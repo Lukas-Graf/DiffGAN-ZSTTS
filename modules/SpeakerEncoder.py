@@ -1,338 +1,368 @@
 """
-Implementation of the Multi head speaker encoder class
-Th class uses CDFSE from an Interspeech paper from 2022
-
-@author: Lukas Graf
+Implementation of the Multi head speaker encoder class (MHSE)
+The class uses CDFSE from an Interspeech paper from 2022
 """
-import math
-
 import torch
 from torch import nn
 import torch.nn.functional as F
 
-from preprocessing.text.symbols import symbols
-from modules.helper import Conv1dAutoTranspose, SEBlock
-from utils.tools import get_mask_from_lengths
+from preprocessing.text.symbols import n_symbols
+from utils.tools import get_mask_from_lengths, get_nr_speakers
+from utils.blocks import (
+    get_sinusoid_encoding_table,
+    FFTBlock,
+    RefScaledDotProductAttention,
+    SEBlock,
+    GradientReversal
+)
 
 
 class SpeakerEncoder(nn.Module):
     """
     TBD
     """
-    def __init__(self, model_config, num_speakers):
+    def __init__(self, model_config, preprocess_config):
         super().__init__()
 
-        # Read params from config
-        in_size = model_config["speaker_encoder"]["in_dim"]
-        hidden_dim = model_config["speaker_encoder"]["hidden_dim"]
-        h_dim_classifiers = model_config["speaker_encoder"]["dim_classifiers"]
+        # Frame-level Encoder for Reference Mel
+        self.frame_encoder = NormalEncoder(
+            conv_channels=model_config["frame_encoder"]["conv_filters"],
+            kernel_size=model_config["frame_encoder"]["kernel_size"],
+            stride=model_config["frame_encoder"]["stride"],
+            padding=model_config["frame_encoder"]["padding"],
+            dropout=model_config["frame_encoder"]["dropout"],
+            out_dim=model_config["frame_encoder"]["out_dim"],
+        )
+        self.content_encoder = MelEncoder(model_config)
 
-        self.prenet = PreNet(in_size=in_size)
-        self.mel_content_enc = MelContentEncoder()
-
-        # Downsample Encoder
-        self.ds_spk_enc = DownsampleEncoder(in_size=hidden_dim)
-        self.ds_cont_enc = DownsampleEncoder(in_size=hidden_dim)
-
-        # Classifier
-        self.phon_clf = PhonemeClassifier(
-            hidden_dim=h_dim_classifiers, num_phonemes=len(symbols)+1
-            )
-        self.spk_clf = SpeakerClassifier(
-            hidden_dim=h_dim_classifiers, num_speakers=num_speakers
+        self.phoneme_classifier = AdversarialClassifier(
+            in_dim=model_config["frame_encoder"]["out_dim"],
+            out_dim=n_symbols(preprocess_config["preprocessing"]["text"]["language"]),
+            hidden_dims=model_config["classifier"]["cls_hidden"]
         )
 
-        # Reference Attention
-        self.ref_att = ReferenceAttention()
+        self.ds_content_encoder = DownsampleEncoder(
+            in_dim=model_config["frame_encoder"]["out_dim"],
+            conv_channels=model_config["downsample_encoder"]["conv_filters"],
+            kernel_size=model_config["downsample_encoder"]["kernel_size"],
+            stride=model_config["downsample_encoder"]["stride"],
+            padding=model_config["downsample_encoder"]["padding"],
+            dropout=model_config["downsample_encoder"]["dropout"],
+            pooling_sizes=model_config["downsample_encoder"]["pooling_sizes"],
+            out_dim=model_config["downsample_encoder"]["out_dim"],
+        )
 
+        self.ds_speaker_encoder = DownsampleEncoder(
+            in_dim=model_config["frame_encoder"]["out_dim"],
+            conv_channels=model_config["downsample_encoder"]["conv_filters"],
+            kernel_size=model_config["downsample_encoder"]["kernel_size"],
+            stride=model_config["downsample_encoder"]["stride"],
+            padding=model_config["downsample_encoder"]["padding"],
+            dropout=model_config["downsample_encoder"]["dropout"],
+            pooling_sizes=model_config["downsample_encoder"]["pooling_sizes"],
+            out_dim=model_config["downsample_encoder"]["out_dim"],
+        )
+
+        self.ds_times = 1
+        for i in model_config["downsample_encoder"]["pooling_sizes"]:
+            self.ds_times *= i 
+
+        # Speaker classifier on every local speaker embedding (L_speaker, Eq. 15)
+        self.speaker_classifier = AdversarialClassifier(
+            in_dim=model_config["downsample_encoder"]["out_dim"],
+            out_dim=get_nr_speakers(model_config),
+            hidden_dims=model_config["classifier"]["cls_hidden"]
+        )
+
+        # Multi-head reference attention + SE-Block = MHSE
+        self.ref_atten = ReferenceAttention(
+            query_dim=model_config["transformer"]["encoder_hidden"],
+            key_dim=model_config["reference_attention"]["key_dim"],
+            ref_attention_dim=model_config["reference_attention"]["attention_dim"],
+            ref_attention_dropout=model_config["reference_attention"]["attention_dropout"],
+            n_head=model_config["reference_attention"]["n_head"],
+        )
         self.se_block = SEBlock(
-            model_config["speaker_encoder"]["se_block_out"]
+            model_config["downsample_encoder"]["out_dim"],
+            model_config["reference_attention"]["se_reduction"],
         )
 
-    def forward(self, ref_mel, text_embeddings, text_lengths=None,
-                ref_mel_lengths=None, is_training=True):
+    def forward(self, ref_mels, text_emb, text_lengths, ref_mel_masks, ref_mel_lens, max_ref_mel_lens):
         """
-        TBD
+        Multi-Head Speaker Encoder (MHSE): CDFSE with multi-head reference attention + SE-Block.
+
+        Returns:
+            dict: phoneme-level speaker embedding [B, T_text, H] and the classifier logits
         """
-        # No transpose because prenet uses Conv1dAutoTranspose
-        # Features is the hidden_dim here
-        x_prenet = self.prenet(ref_mel) # [B, Seq, Features (512)]
+        frame_feature = self.frame_encoder(ref_mels)
+        content_feature = self.content_encoder(frame_feature, ref_mel_masks)
+        ref_content_predict = self.phoneme_classifier(content_feature, is_reversal=False)
+        ref_local_content_emb = self.ds_content_encoder(content_feature)
+        ref_local_speaker_emb = self.ds_speaker_encoder(frame_feature)
 
-        # Feature Extraction
-        content_feats = self.mel_content_enc(x_prenet)
-        content_keys = self.ds_cont_enc(content_feats)
-        speaker_values = self.ds_spk_enc(x_prenet)
+        # Local speaker labels are predicted for every downsampled frame
+        ref_local_lens = torch.clamp(ref_mel_lens // self.ds_times, min=1)
+        ref_local_masks = get_mask_from_lengths(ref_local_lens, ref_local_speaker_emb.size(1))
+        speaker_predicts = self.speaker_classifier(ref_local_speaker_emb, is_reversal=False)
 
-        # --- Multi-Reference Attention ---
-        style_embed, _alignments = self.ref_att(
-            text_embeddings=text_embeddings,
-            text_lengths=text_lengths,
-            key=content_keys,
-            value=speaker_values,
-            ref_mels=ref_mel,
-            ref_mel_lengths=ref_mel_lengths
+        local_spk_emb, ref_alignments = self.ref_atten(
+            text_emb, text_lengths, ref_local_content_emb, ref_local_speaker_emb, ref_mels, ref_mel_lens
         )
+        text_masks = get_mask_from_lengths(text_lengths, text_emb.size(1))
+        local_spk_emb = self.se_block(local_spk_emb, text_masks)
 
-        # The output of reference attention is the same and should be the same
-        # -> Batch, Seq, Feat (256 here i think)
-        # Check if dimension in reference attention are right 256 and 128
-        # Get final style embedding for variance adaptor
-        style_embed = self.se_block(style_embed)
-
-        # Phoneme and Speaker classifiers
-        phone_logits, spk_logits = None, None
-        if is_training:
-            # Here we have Batch, Seq, Features
-            phone_logits = self.phon_clf(content_keys)
-            spk_logits = self.spk_clf(speaker_values)
-
-        return style_embed, _alignments, phone_logits, spk_logits
+        return {
+            "ref_mel_content_pred" : ref_content_predict,
+            "ref_mel_alignments" : ref_alignments,
+            "ref_mel_masks" : ref_mel_masks,
+            "local_speaker_emb" : local_spk_emb,
+            "speaker_predict" : speaker_predicts,
+            "ref_local_masks" : ref_local_masks,
+        }
 
 
-class PreNet(nn.Module):
-    """
-    TBD
-    """
-    def __init__(self, in_size: int, hidden_size: int =512,
-                 kernel_size: int =5, padding: int =2) -> None:
-        super().__init__()
-        self.block = nn.Sequential(
-            Conv1dAutoTranspose(
-                in_channels=in_size,
-                out_channels=hidden_size,
-                kernel_size=kernel_size,
-                padding=padding
-            ),
-            nn.ReLU(),
-            Conv1dAutoTranspose(
-                in_channels=hidden_size,
-                out_channels=hidden_size,
-                kernel_size=kernel_size,
-                padding=padding
-            ),
-            nn.ReLU()
-        )
+class NormalEncoder(nn.Module):
+    def __init__(self, in_dim=80, conv_channels=[256, 128, 64], kernel_size=3,
+                 stride=1, padding=1, dropout=0.5, out_dim=256):
+        super(NormalEncoder, self).__init__()
+
+        # convolution layers followed by batch normalization and ReLU activation
+        K = len(conv_channels)
+        
+        # 1-D convolution layers
+        filters = [in_dim] + conv_channels
+
+        self.conv1ds = nn.ModuleList(
+            [nn.Conv1d(in_channels=filters[i],
+                       out_channels=filters[i+1],
+                       kernel_size=kernel_size,
+                       stride=stride,
+                       padding=padding)
+             for i in range(K)])
+
+        # 1-D batch normalization (BN) layers
+        self.bns = nn.ModuleList(
+            [nn.BatchNorm1d(num_features=conv_channels[i])
+             for i in range(K)])
+
+        # ReLU
+        self.relu = nn.ReLU()
+
+        # dropout
+        self.dropout = nn.Dropout(dropout)
+
+        self.outlayer = nn.Linear(in_features=conv_channels[-1], out_features=out_dim)
 
     def forward(self, x):
-        """
-        TBD
-        """
-        return self.block(x)
+        # transpose to (B, embed_dim, T) for convolution, and then back
+        out = x.transpose(1, 2)
+        for conv, bn in zip(self.conv1ds, self.bns):
+            out = conv(out)
+            out = self.relu(out)
+            out = bn(out)  # [B, 128, T//2^K, mel_dim//2^K], where 128 = conv_channels[-1]
+            out = self.dropout(out)
 
+        out = out.transpose(1, 2)  # [B, T//2^K, 128, mel_dim//2^K]
+        B, T = out.size(0), out.size(1)
+        out = out.contiguous().view(B, T, -1)  # [B, T//2^K, 128*mel_dim//2^K]
 
-class MelContentEncoder(nn.Module):
+        out = self.outlayer(out)
+        return out
+
+class AdversarialClassifier(nn.Module):
     """
-    TBD
+    AdversarialClassifier
+        - 1 gradident reversal layer
+        - n hidden linear layers with ReLU activation
+        - 1 output linear layer returning logits (CrossEntropyLoss applies the softmax)
     """
-    def __init__(self, d_model: int =512, nhead: int =8,
-                 num_lay: int =4):
-        super().__init__()
-        encoder_layers = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            batch_first=True
+    def __init__(self, in_dim, out_dim, hidden_dims=[256], rev_scale=1):
+        """
+        Args:
+            in_dim: input dimension
+            out_dim: number of units of output layer (number of classes)
+            hidden_dims: number of units of hidden layers
+            rev_scale: gradient reversal scale
+        """
+        super(AdversarialClassifier, self).__init__()
+
+        self.gradient_rev = GradientReversal(rev_scale)
+
+        in_sizes = [in_dim] + hidden_dims[:]
+        out_sizes = hidden_dims[:] + [out_dim]
+        self.layers = nn.ModuleList(
+            [nn.Linear(in_size, out_size, bias=True)
+             for (in_size, out_size) in zip(in_sizes, out_sizes)])
+
+        self.activations = [nn.ReLU()] * len(hidden_dims) + [nn.Identity()]
+
+    def forward(self, x, is_reversal=True):
+        if is_reversal:
+            x = self.gradient_rev(x)
+        for (linear, activate) in zip(self.layers, self.activations):
+            x = activate(linear(x))
+        return x
+
+class MelEncoder(nn.Module):
+    """ Reference Mel Encoder """
+
+    def __init__(self, config):
+        super(MelEncoder, self).__init__()
+
+        n_position = config["max_seq_len"] + 1
+        n_layers = config["transformer"]["encoder_layer"]
+        n_head = config["transformer"]["encoder_head"]
+        d_k = d_v = (
+            config["transformer"]["encoder_hidden"]
+            // config["transformer"]["encoder_head"]
         )
-        self.transformer_blocks = nn.TransformerEncoder(
-            encoder_layer=encoder_layers,
-            num_layers=num_lay
+        d_model = config["transformer"]["encoder_hidden"]
+        d_inner = config["transformer"]["conv_filter_size"]
+        kernel_size = config["transformer"]["conv_kernel_size"]
+        dropout = config["transformer"]["encoder_dropout"]
+
+        self.max_seq_len = config["max_seq_len"]
+        self.d_model = d_model
+
+        self.position_enc = nn.Parameter(
+            get_sinusoid_encoding_table(n_position, config["transformer"]["encoder_hidden"]).unsqueeze(0),
+            requires_grad=False,
         )
 
-    def forward(self, x):
-        """
-        TBD
-        """
-        return self.transformer_blocks(x)
-
-
-class PhonemeClassifier(nn.Module):
-    """
-    Predicts the frame-level phoneme labels from the
-    outputs of the mel content encoder, to constrain it to
-    encode content information
-
-    I think this is only used for training
-    """
-    def __init__(self, hidden_dim, num_phonemes):
-        super().__init__()
-        self.projection = nn.Linear(hidden_dim, num_phonemes)
-
-    def forward(self, content_embeddings):
-        """
-        TBD
-        """
-        logits = self.projection(content_embeddings)
-        return logits
-
-
-class SpeakerClassifier(nn.Module):
-    """
-    TBD
-    """
-    def __init__(self, hidden_dim, num_speakers):
-        super().__init__()
-        self.classifier = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(), # Or nn.Mish()
-            nn.Dropout(0.1),
-            nn.Linear(hidden_dim, num_speakers)
+        self.layer_stack = nn.ModuleList(
+            [
+                FFTBlock(
+                    d_model, n_head, d_k, d_v, d_inner, kernel_size, dropout=dropout
+                )
+                for _ in range(n_layers)
+            ]
         )
 
-    def forward(self, local_speaker_embeddings):
-        """
-        TBD
-        """
-        # Dim 1 to pool across time/seq dimension -> B,T,F so 1
-        pooled = torch.mean(local_speaker_embeddings, dim=1)
-        logits = self.classifier(pooled)
-        return logits
+        self.IN = nn.InstanceNorm1d(config["transformer"]["encoder_hidden"])
 
+
+    def forward(self, src_seq, mask, return_attns=False):
+
+        enc_slf_attn_list = []
+        batch_size, max_len = src_seq.shape[0], src_seq.shape[1]
+
+        # -- Prepare masks
+        slf_attn_mask = mask.unsqueeze(1).expand(-1, max_len, -1)
+
+        # -- Forward
+        # Longer than the positional table -> build a fitting table on the fly
+        if src_seq.shape[1] > self.max_seq_len:
+            enc_output = src_seq + get_sinusoid_encoding_table(
+                src_seq.shape[1], self.d_model
+            )[: src_seq.shape[1], :].unsqueeze(0).expand(batch_size, -1, -1).to(
+                src_seq.device
+            )
+        else:
+            enc_output = src_seq + self.position_enc[
+                :, :max_len, :
+            ].expand(batch_size, -1, -1)
+
+        for enc_layer in self.layer_stack:
+            enc_output, enc_slf_attn = enc_layer(
+                enc_output, mask=mask, slf_attn_mask=slf_attn_mask
+            )
+            if return_attns:
+                enc_slf_attn_list += [enc_slf_attn]
+
+        enc_output = enc_output.transpose(1, 2)
+        enc_output = self.IN(enc_output)
+        enc_output = enc_output.transpose(1, 2)
+
+
+        return enc_output
 
 class DownsampleEncoder(nn.Module):
-    """
-    TBD
-    """
-    def __init__(self, in_size: int, kernel_size: int =3):
-        super().__init__()
-        filter_sizes: list[int] = [128, 256, 512, 512]
-        layers = []
+    def __init__(self, in_dim=256, conv_channels=[256, 256, 256, 256], kernel_size=3, stride=1, padding=1, dropout=0.2, pooling_sizes=[2, 2, 2, 2], out_dim=256):
+        super(DownsampleEncoder, self).__init__()
 
-        current_in: int = in_size
-        for out_size in filter_sizes:
-            layers.extend(
-                [
-                    nn.Conv1d(
-                        in_channels=current_in,
-                        out_channels=out_size,
-                        kernel_size=kernel_size,
-                        padding=1
-                    ),
-                    nn.AvgPool1d(kernel_size=2),
-                    nn.ReLU(),
-                    nn.BatchNorm1d(num_features=out_size)
-                ]
-            )
-            current_in = out_size
+        K = len(conv_channels)
+        
+        # 1-D convolution layers
+        filters = [in_dim] + conv_channels
 
-        self.conv_block = nn.Sequential(*layers)
-        self.fc = nn.Sequential(
-            nn.Linear(in_features=current_in, out_features=256),
+        self.conv1ds = nn.ModuleList(
+            [nn.Conv1d(in_channels=filters[i],
+                       out_channels=filters[i+1],
+                       kernel_size=kernel_size,
+                       stride=stride,
+                       padding=padding)
+             for i in range(K)])
+
+        # 1-D batch normalization (BN) layers
+        self.bns = nn.ModuleList(
+            [nn.BatchNorm1d(num_features=conv_channels[i])
+             for i in range(K)])
+
+        self.pools = nn.ModuleList(
+            [nn.AvgPool1d(kernel_size=pooling_sizes[i]) for i in range(K)]
+        )
+
+        # ReLU
+        self.relu = nn.ReLU()
+
+        # dropout
+        self.dropout = nn.Dropout(dropout)
+
+
+
+        self.local_outlayer = nn.Sequential(
+            nn.Linear(in_features=conv_channels[-1],
+                      out_features=out_dim),
             nn.Tanh()
         )
 
-    def forward(self, x):
-        """
-        TBD
-        """
-        # Transpose is needed here bec B, Seq, Features comes in and 1dconv is used
-        x = x.transpose(1, 2)
-        out = self.conv_block(x)
-        out = out.transpose(1, 2)
-        out = self.fc(out)
-        return out
+    def forward(self, inputs):
+        out = inputs.transpose(1, 2)
+        for conv, bn, pool in zip(self.conv1ds, self.bns, self.pools):
+            out = conv(out)    
+            out = self.relu(out)  
+            out = bn(out) # [B, 128, T//2^K, mel_dim//2^K], where 128 = conv_channels[-1]
+            out = self.dropout(out)
+            out = pool(out)
 
+        out = out.transpose(1, 2)  # [B, T//2^K, 128, mel_dim//2^K]
+        B, T = out.size(0), out.size(1)
+        out = out.contiguous().view(B, T, -1)  # [B, T//2^K, 128*mel_dim//2^K]
+
+        local_output = self.local_outlayer(out)
+        return local_output
 
 class ReferenceAttention(nn.Module):
-    """
-    TBD
-    """
-    def __init__(self, query_dim=256, key_dim=256,
-                 ref_attention_dim=128, ref_attention_dropout=0):
+    '''
+    embedded_text --- [N, seq_len, text_embedding_dim]
+    mels --- [N, n_mels*r, Ty/r], r=1
+    style_embed --- [N, seq_len, style_embedding_dim]
+    alignments --- [N, seq_len, ref_len], Ty/r = ref_len
+    '''
+    def __init__(self, query_dim=256, key_dim=256, ref_attention_dim=128, ref_attention_dropout=0, n_head=4):
         super(ReferenceAttention, self).__init__()
-        self.attn = ScaledDotProductAttention(
-            query_dim,
-            key_dim,
-            ref_attention_dim,
-            ref_attention_dropout
-            )
+        self.attn = RefScaledDotProductAttention(query_dim, key_dim, ref_attention_dim, ref_attention_dropout, n_head)
 
-    def forward(self, text_embeddings, text_lengths, key,
-                value, ref_mels, ref_mel_lengths):
-        """
-        TBD
-        """
+    def forward(self, text_embeddings, text_lengths, key, value, ref_mels, ref_mel_lengths):
+
         if text_lengths is None and ref_mel_lengths is None:
             attn_mask = None
         else:
-            # Get attention mask
+            # Get attention mask (1 = valid, 0 = padding)
+            # get_mask_from_lengths returns True for padding -> invert it
             # 1. text mask
             text_total_length = text_embeddings.size(1)  # [N, T_x, dim]
-            text_mask = get_mask_from_lengths(
-                text_lengths,
-                text_total_length
-                ).float().unsqueeze(-1)  # [B, seq_len, 1]
+            text_mask = (~get_mask_from_lengths(text_lengths, text_total_length)).float().unsqueeze(-1)  # [B, seq_len, 1]
             # 2. mel mask (regularized to phoneme_scale)
             ref_mel_total_length = ref_mels.size(1)  # [N, T_y, n_mels]
-            ref_mel_mask = get_mask_from_lengths(
-                ref_mel_lengths,
-                ref_mel_total_length
-                ).float().unsqueeze(-1)  # [B, rseq_len, 1]
-            ref_mel_mask = F.interpolate(
-                ref_mel_mask.transpose(1, 2),
-                size=key.size(1)
-                )  # [B, 1, Ty]
+            ref_mel_mask = (~get_mask_from_lengths(ref_mel_lengths, ref_mel_total_length)).float().unsqueeze(-1)  # [B, rseq_len, 1]
+            ref_mel_mask = F.interpolate(ref_mel_mask.transpose(1, 2), size=key.size(1))  # [B, 1, Ty]
+            # 3. The attention mask -> 1 where text AND ref frame are valid
+            attn_mask = torch.bmm(text_mask, ref_mel_mask)  # [N, seq_len, ref_len]
 
-            # 3. The attention mask
-            attn_mask = 1 - torch.bmm(text_mask, ref_mel_mask)  # [N, seq_len, ref_len]
 
         # Attention
         style_embed, alignments = self.attn(text_embeddings, key, value, attn_mask)
 
+
         return style_embed, alignments
-
-
-class ScaledDotProductAttention(nn.Module):
-    """
-    From attention is all you need
-    """
-
-    def __init__(self, query_dim, key_dim, ref_attention_dim, ref_attention_dropout):
-        super().__init__()
-        self.dropout = nn.Dropout(ref_attention_dropout) if ref_attention_dropout > 0 else nn.Identity()
-
-        self.d_q = query_dim
-        self.d_k = key_dim
-
-        self.linears = nn.ModuleList([
-            LinearNorm(in_dim, ref_attention_dim, bias=False, w_init_gain='tanh') \
-            for in_dim in (self.d_q, self.d_k)
-        ])
-
-        self.score_mask_value = -1e9
-
-    def forward(self, q, k, v, mask=None):
-        """
-        TBD
-        """
-        q, k = [linear(vector) for linear, vector in zip(self.linears, (q, k))]
-        # alignment = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
-        alignment = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(q.size(-1))
-
-        if mask is not None:
-            # Changed mask == 1 to mask == 0
-            alignment = alignment.masked_fill_(mask == 1, self.score_mask_value)
-
-        attention_weights = F.softmax(alignment, dim=-1)
-        attention_weights = self.dropout(attention_weights) \
-            if self.dropout is not None else attention_weights
-
-        attention_context = torch.bmm(attention_weights, v)  # [N, seq_len, prosody_embedding_dim]
-
-        return attention_context, attention_weights
-
-class LinearNorm(torch.nn.Module):
-    """
-    TBD
-    """
-    def __init__(self, in_dim, out_dim, bias=True, w_init_gain='linear'):
-        super().__init__()
-        self.linear_layer = nn.Linear(in_dim, out_dim, bias=bias)
-
-        nn.init.xavier_uniform_(
-            self.linear_layer.weight,
-            gain=nn.init.calculate_gain(w_init_gain))
-
-    def forward(self, x):
-        """
-        TBD
-        """
-        return self.linear_layer(x)

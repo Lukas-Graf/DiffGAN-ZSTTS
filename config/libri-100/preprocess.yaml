@@ -1,0 +1,37 @@
+dataset: "libri-train-100"
+
+path:
+  corpus_path: "data/LibriTTS/train-clean-100"
+  lexicon_path: "data/libritts-lexicon.txt"
+  lexicon_fallback: "your-path" # Colab (Google Drive)
+  raw_path: "data/libri-train-100/PrepAlign" # Out path after prepare_align
+  text_grid_path: "data/libri-train-100/TextGrid"
+  preprocessed_path: "data/libri-train-100/libri-train-100"
+
+mfa:
+  acoustic_model: "english_us_arpa"
+  g2p_model: null # lexicon covers LibriTTS
+  num_jobs: 8
+
+preprocessing:
+  val_size: 0 # 0 for full training data -> LibriTTS used 512
+  text:
+    text_cleaners: ["english_cleaners"]
+    language: "en"
+  audio:
+    sampling_rate: 22050
+    max_wav_value: 32768.0
+  stft:
+    filter_length: 1024
+    hop_length: 256
+    win_length: 1024
+  mel:
+    n_mel_channels: 80
+    mel_fmin: 0
+    mel_fmax: 8000 # please set to 8000 for HiFi-GAN vocoder, set to null for MelGAN vocoder
+  pitch:
+    feature: "frame_level" # support 'phoneme_level' or 'frame_level'
+    normalization: True
+  energy:
+    feature: "frame_level" # support 'phoneme_level' or 'frame_level'
+    normalization: True

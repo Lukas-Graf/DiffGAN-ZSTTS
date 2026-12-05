@@ -3,14 +3,30 @@
 
 # ---- Standard Packages ----
 g2p-en==2.1.0
-pyworld==0.3.5
-matplotlib==3.11.1
-unidecode == 1.1.1
-tgt == 1.5
+pyworld==0.3.5 # You have to install setuptools <70.0.0 which is then not compatible with cu132
+matplotlib==3.11.2
+unidecode==1.4.0
+num2words==0.5.14 # used by preprocessing/text/numbers_german.py
+tensorboard==2.21.0 # SummaryWriter in utils/tools.py
+tgt==1.5
 PyYAML==6.0.3
 pytorch-msssim==1.0.0
+librosa==1.0.0
+speechbrain==1.1.1
+datasets==5.0.1
+huggingface_hub==1.33.0
+python-dotenv==1.2.3
+scipy==1.18.1
+jiwer==4.0.0 # WER/CER in evaluate.py
+transformers==5.19.0 # Whisper in evaluate.py
+scikit-learn==1.9.0
+soundfile==0.14.0
+pandas==3.0.5
+tqdm==4.70.0
+inflect==7.5.0
+kagglehub==1.0.2 # data/load_data.py
+
 # ---- Deep Learning Packages  ----
 torch
 torchcodec
 torchaudio
-torchvision

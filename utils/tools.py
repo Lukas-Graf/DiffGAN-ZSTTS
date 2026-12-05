@@ -2,72 +2,51 @@
 TBD
 """
 import os
+import json
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
-import numpy as np
 import matplotlib
 from matplotlib import pyplot as plt
-
 
 matplotlib.use("Agg")
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 def to_device(data, device):
     """
-    TBD
+    Move the tensor values to device.
+
+    Non-tensor metadata such as IDs and raw texts is preserved.
     """
-    if len(data) == 12:
-        (
-            ids,
-            raw_texts,
-            speakers,
-            texts,
-            src_lens,
-            max_src_len,
-            mels,
-            mel_lens,
-            max_mel_len,
-            pitches,
-            energies,
-            durations,
-        ) = data
 
-        speakers = torch.from_numpy(speakers).long().to(device)
-        texts = torch.from_numpy(texts).long().to(device)
-        src_lens = torch.from_numpy(src_lens).to(device)
-        mels = torch.from_numpy(mels).float().to(device)
-        mel_lens = torch.from_numpy(mel_lens).to(device)
-        pitches = torch.from_numpy(pitches).float().to(device)
-        energies = torch.from_numpy(energies).to(device)
-        durations = torch.from_numpy(durations).long().to(device)
+    tensor_dtypes = {
+        "texts": torch.long,
+        "texts_lengths": torch.long,
+        "ref_mels": torch.float32,
+        "ref_mel_lens": torch.long,
+        "ref_phonemes": torch.long,
+        "mels": torch.float32,
+        "mel_lengths": torch.long,
+        "p_targets": torch.float32,
+        "e_targets": torch.float32,
+        "d_targets": torch.long,
+        "speakers": torch.long,
+    }
 
-        return (
-            ids,
-            raw_texts,
-            speakers,
-            texts,
-            src_lens,
-            max_src_len,
-            mels,
-            mel_lens,
-            max_mel_len,
-            pitches,
-            energies,
-            durations,
-        )
+    # Copy the dictionary so the original batch is not modified.
+    batch = data.copy()
 
-    if len(data) == 6:
-        (ids, raw_texts, speakers, texts, src_lens, max_src_len) = data
+    for key, dtype in tensor_dtypes.items():
+        if batch.get(key) is not None:
+            batch[key] = torch.as_tensor(
+                batch[key],
+                dtype=dtype,
+                device=device,
+            )
 
-        speakers = torch.from_numpy(speakers).long().to(device)
-        texts = torch.from_numpy(texts).long().to(device)
-        src_lens = torch.from_numpy(src_lens).to(device)
-
-        return (ids, raw_texts, speakers, texts, src_lens, max_src_len)
-
-    raise IndexError(f"Data object of size {len(data)} does not match function")
+    return batch
 
 def detach_all(obj):
     """
@@ -94,7 +73,6 @@ def get_mask_from_lengths(lengths, max_len=None):
 
     return mask
 
-
 def expand(values, durations):
     """
     TBD
@@ -103,7 +81,6 @@ def expand(values, durations):
     for value, d in zip(values, durations):
         out += [value] * max(0, int(d))
     return np.array(out)
-
 
 def plot_mel(data, stats, titles):
     """
@@ -162,7 +139,6 @@ def plot_mel(data, stats, titles):
 
     return fig
 
-
 def pad_1D(inputs, PAD=0):
     """
     TBD
@@ -177,7 +153,6 @@ def pad_1D(inputs, PAD=0):
     padded = np.stack([pad_data(x, max_len, PAD) for x in inputs])
 
     return padded
-
 
 def pad_2D(inputs, maxlen=None):
     """
@@ -202,7 +177,6 @@ def pad_2D(inputs, maxlen=None):
 
     return output
 
-
 def pad(input_ele, mel_max_length=None):
     """
     TBD
@@ -213,7 +187,7 @@ def pad(input_ele, mel_max_length=None):
         max_len = max([input_ele[i].size(0) for i in range(len(input_ele))])
 
     out_list = []
-    for i, batch in enumerate(input_ele):
+    for batch in input_ele:
         one_batch_padded = 0.0
         if len(batch.shape) == 1:
             one_batch_padded = F.pad(
@@ -228,21 +202,10 @@ def pad(input_ele, mel_max_length=None):
     return out_padded
 
 def log(logger, step=None, losses=None, fig=None, audio=None,
-        sampling_rate=22050, tag=""):
+        sampling_rate=22050, tag="", prefix="Loss"):
     if losses is not None:
-        logger.add_scalar("Loss/L_G", losses[0], step)
-        logger.add_scalar("Loss/L_D", losses[1], step)
-        logger.add_scalar("Loss/L_pitch", losses[2], step)
-        logger.add_scalar("Loss/L_energy", losses[3], step)
-        logger.add_scalar("Loss/L_duration", losses[4], step)
-        logger.add_scalar("Loss/L_VR", losses[5], step)
-        logger.add_scalar("Loss/L_mel", losses[6], step)
-        logger.add_scalar("Loss/L_cont", losses[7], step)
-        logger.add_scalar("Loss/L_spk", losses[8], step)
-        logger.add_scalar("Loss/L_style", losses[9], step)
-        logger.add_scalar("Loss/L_adv", losses[10], step)
-        logger.add_scalar("Loss/L_fm", losses[11], step)
-        
+        for l_name, l_value in losses.items():
+            logger.add_scalar(f"{prefix}/{l_name}", l_value, step)
 
     if fig is not None:
         logger.add_figure(tag, fig)
@@ -251,10 +214,12 @@ def log(logger, step=None, losses=None, fig=None, audio=None,
         logger.add_audio(
             tag,
             audio / max(abs(audio)),
+            global_step=step,
             sample_rate=sampling_rate,
         )
 
 def init_logger(train_config):
+    print("Initializing Loggers ...\n")
     for p in train_config["path"].values():
         os.makedirs(p, exist_ok=True)
     train_log_path = os.path.join(train_config["path"]["log_path"], "train")
@@ -265,3 +230,26 @@ def init_logger(train_config):
     val_logger = SummaryWriter(val_log_path)
 
     return train_logger, val_logger, train_log_path, val_log_path
+
+def get_train_params(train_config, user_args):
+    t_params: dict = {
+        "epoch" : 1,
+        "step" : user_args.restore_step + 1,
+        "warmup" : train_config["step"]["warmup"],
+        "val_step" : train_config["step"]["val_step"],
+        "synth_step" : train_config["step"]["synth_step"],
+        "save_step" : train_config["step"]["save_step"],
+        "log_step" : train_config["step"]["log_step"],
+        "total_step" : train_config["step"]["total_step"]
+    }
+    return t_params
+
+def get_nr_speakers(model_config):
+    # speakers for speaker_encoder
+    with open(
+        os.path.join(model_config["meta_jsons_path"], "speakers.json"),
+        "r",
+        encoding="utf-8"
+    ) as f:
+        n_speaker = len(json.load(f))
+    return n_speaker

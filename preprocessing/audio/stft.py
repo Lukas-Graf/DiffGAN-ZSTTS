@@ -5,12 +5,18 @@ from scipy.signal import get_window
 from librosa.util import pad_center, tiny
 from librosa.filters import mel as librosa_mel_fn
 
-from audio.audio_processing import (
-    dynamic_range_compression,
-    dynamic_range_decompression,
-    window_sumsquare,
-)
-
+try:
+    from audio.audio_processing import (
+        dynamic_range_compression,
+        dynamic_range_decompression,
+        window_sumsquare,
+    )
+except ModuleNotFoundError:
+    from preprocessing.audio.audio_processing import (
+            dynamic_range_compression,
+            dynamic_range_decompression,
+            window_sumsquare,
+    )
 
 class STFT(torch.nn.Module):
     """adapted from Prem Seetharaman's https://github.com/pseeth/pytorch-stft"""
@@ -166,7 +172,7 @@ class TacotronSTFT(torch.nn.Module):
         assert torch.min(y) >= -1.0
         assert torch.max(y) <= 1.0
 
-        magnitudes, phases = self.stft_fn.transform(y)
+        magnitudes, _phases = self.stft_fn.transform(y)
         magnitudes = magnitudes.detach()
 
         mel_output = torch.matmul(self.mel_basis.to(magnitudes.device), magnitudes)

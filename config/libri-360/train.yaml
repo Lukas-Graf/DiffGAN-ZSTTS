@@ -1,0 +1,36 @@
+path:
+  ckpt_path: "your-path"
+  log_path: "your-path"
+  result_path: "your-path"
+
+optimizer_generator:
+  lr: 0.0001
+  betas: [0.5, 0.9]
+  eps: 1.0e-9
+  weight_decay: 0.0 # paper: plain Adam
+
+optimizer_discriminator:
+  lr: 0.0002
+  betas: [0.5, 0.9]
+  eps: 1.0e-9
+  weight_decay: 0.0 # paper: plain Adam
+
+# DiffGAN-TTS: gradient clipping for G and D, exponential lr decay (original: once per epoch,
+# here every step_size steps so the decay does not depend on the dataset size)
+grad_clip_thresh: 1.0
+lr_scheduler:
+  gamma: 0.999
+  step_size: 360 # 0.999^(215000/360) = 0.55 at 215k, continued to 0.999^(300000/360) = 0.43 at 300k
+
+dataset:
+  name: "your-path"
+  val_name: "your-path"
+  batch_size: 72 # G4 with 98 GB VRAM (A100 80 GB: 64)
+
+step:
+  total_step: 300000 # Resumed from 215k (originally 215k, ~133 epochs); 300k = ~186 epochs of train-clean-360 (1,613 steps per epoch)
+  warmup: 0
+  log_step: 450
+  synth_step: 1850
+  val_step: 5000
+  save_step: 5000

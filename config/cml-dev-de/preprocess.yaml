@@ -1,0 +1,65 @@
+# German validation set (CML-TTS German dev split), counterpart of config/libri-dev
+# Run via -> bash preprocessing-pipeline.sh config/cml-dev-de/preprocess.yaml huggingface
+dataset: "CML-TTS-DE-Dev"
+
+path:
+  lexicon_path: "german_mfa" # MFA dictionary (pretrained model name or path)
+  raw_path: "data/CML-TTS-DE-Dev/PrepAlign" # Out path after prepare_align
+  text_grid_path: "data/CML-TTS-DE-Dev/TextGrid"
+  preprocessed_path: "data/CML-TTS-DE-Dev/cml-dev-de"
+
+huggingface: # used by prepare_align.py --source huggingface (streamed, nothing is cached)
+  name: "ylacombe/cml-tts"
+  config: "german"
+  split: "dev" # 5,314 utterances, 30 speakers (none of them in train), 15.4 h
+  # max_speakers: reads the metadata first (streamed, no audio) and spreads max_hours evenly over
+  #               all speakers, cached in <raw_path>/../metadata_<config>_<split>.csv
+  # stream:       takes the utterances in stream order until max_hours (few speakers)
+  selection: "stream" # the whole dev split, no speaker selection needed
+  min_levenshtein: 0.9 # same filter as cml-train-de -> 3,637 utterances remain
+  max_hours: null # null = no limit
+  max_samples: null # null = no limit
+  min_utts_per_speaker: 2 # max_speakers: a speaker needs another utterance as reference
+  min_duration: null # max_speakers: seconds, null = no limit
+  max_duration: null
+  seed: 1234 # max_speakers: random utterances within a speaker
+  max_shards: null # max_speakers: only the first N of 739 shards (~0.37 GB each, random sample), null = all
+  num_workers: 8
+  num_download_threads: 8 # max_speakers: shards read in parallel
+
+# Text frontend of synthesize.py (modules/Dataset.py:DatasetVal)
+inference:
+  lexicon:
+    de: "~/Documents/MFA/pretrained_models/dictionary/german_mfa.dict"
+  g2p_model:
+    de: "german_mfa"
+  conda: "~/Software/miniconda3/bin/conda"
+  conda_env: "aligner"
+
+mfa:
+  acoustic_model: "german_mfa"
+  g2p_model: "german_mfa" # pronunciations for words missing in the dictionary (old spelling, names)
+  num_jobs: 8
+
+preprocessing:
+  val_size: 0 # 0 for full training data
+  text:
+    text_cleaners: ["german_cleaners"]
+    language: "de"
+  audio:
+    sampling_rate: 22050 # CML-TTS is already 22050 Hz
+    max_wav_value: 32768.0
+  stft:
+    filter_length: 1024
+    hop_length: 256
+    win_length: 1024
+  mel:
+    n_mel_channels: 80
+    mel_fmin: 0
+    mel_fmax: 8000 # please set to 8000 for HiFi-GAN vocoder, set to null for MelGAN vocoder
+  pitch:
+    feature: "frame_level" # support 'phoneme_level' or 'frame_level'
+    normalization: True
+  energy:
+    feature: "frame_level" # support 'phoneme_level' or 'frame_level'
+    normalization: True

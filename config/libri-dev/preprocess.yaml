@@ -1,14 +1,20 @@
-dataset: "LibriTTS"
+dataset: "libri-dev"
 
 path:
   corpus_path: "data/LibriTTS/dev-clean"
   lexicon_path: "data/libritts-lexicon.txt"
-  raw_path: "data/LibriTTS-Dev-Prep/LibriTTS-PrepAlign" # Out path after prepare_align
-  text_grid_path: "data/LibriTTS-Dev-Prep/LibriTTS-TextGrid"
-  preprocessed_path: "data/LibriTTS-Dev-Prep/LibriTTS-Preprocessed"
+  lexicon_fallback: "your-path" # Colab (Google Drive)
+  raw_path: "data/libri-dev/PrepAlign" # Out path after prepare_align
+  text_grid_path: "data/libri-dev/TextGrid"
+  preprocessed_path: "data/libri-dev/libri-dev"
+
+mfa:
+  acoustic_model: "english_us_arpa"
+  g2p_model: null # lexicon covers LibriTTS
+  num_jobs: 8
 
 preprocessing:
-  val_size: 512
+  val_size: 0 # 0 for full training data -> LibriTTS used 512
   text:
     text_cleaners: ["english_cleaners"]
     language: "en"

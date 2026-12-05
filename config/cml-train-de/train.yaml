@@ -1,0 +1,36 @@
+path:
+  ckpt_path: "your-path"
+  log_path: "your-path"
+  result_path: "your-path"
+
+optimizer_generator:
+  lr: 0.0001
+  betas: [0.5, 0.9]
+  eps: 1.0e-9
+  weight_decay: 0.0 # paper: plain Adam
+
+optimizer_discriminator:
+  lr: 0.0002
+  betas: [0.5, 0.9]
+  eps: 1.0e-9
+  weight_decay: 0.0 # paper: plain Adam
+
+# DiffGAN-TTS: gradient clipping for G and D, exponential lr decay (original: once per epoch,
+# here every step_size steps so the decay does not depend on the dataset size)
+grad_clip_thresh: 1.0
+lr_scheduler:
+  gamma: 0.999
+  step_size: 400
+
+dataset:
+  name: "your-path"
+  val_name: "your-path"
+  batch_size: 64
+
+step:
+  total_step: 200000
+  warmup: 0
+  log_step: 450
+  synth_step: 1850
+  val_step: 10000
+  save_step: 10000

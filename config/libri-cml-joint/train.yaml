@@ -1,0 +1,45 @@
+path:
+  ckpt_path: "your-path"
+  log_path: "your-path"
+  result_path: "your-path"
+
+# Fine-tuning from the English libri-train-360 checkpoint (295k, train.py --init_from): fresh Adam,
+# lr halved. The English run ended at 0.43x (4.3e-5 for G), so 5e-5 continues at about that level.
+optimizer_generator:
+  lr: 0.00005
+  betas: [0.5, 0.9]
+  eps: 1.0e-9
+  weight_decay: 0.0 # paper: plain Adam
+
+optimizer_discriminator:
+  lr: 0.0001 # 2x the generator lr, as in the English run
+  betas: [0.5, 0.9]
+  eps: 1.0e-9
+  weight_decay: 0.0 # paper: plain Adam
+
+# DiffGAN-TTS: gradient clipping for G and D, exponential lr decay (original: once per epoch,
+# here every step_size steps so the decay does not depend on the dataset size)
+grad_clip_thresh: 1.0
+lr_scheduler:
+  gamma: 0.999
+  step_size: 360 # same as libri-360; 0.999^(90000/360) = 0.78 at the end of training
+
+dataset:
+  # Merged at load time (modules/Dataset.py) and shuffled together, so a batch mixes English and
+  # German (~57/43). Speaker IDs are shifted per source in this order -> run data/merge_meta.py
+  # after changing the sources
+  sources:
+    - {name: "your-path", meta: "data/meta/libri-train-360", language: "en"} # 116,144 utts, 904 speakers
+    - {name: "your-path", meta: "data/meta/cml-train-de", language: "de"} # 89,033 utts, 167 speakers
+  val_sources:
+    - {name: "your-path", meta: "data/meta/libri-dev", language: "en"} # 5,711 utts, 40 speakers
+    - {name: "your-path", meta: "data/meta/cml-dev-de", language: "de"} # config/cml-dev-de, 30 speakers
+  batch_size: 72 # G4 with 98 GB VRAM (A100 80 GB: 64)
+
+step:
+  total_step: 90000 # ~32 epochs of both datasets (205,177 utts, 2,850 steps per epoch)
+  warmup: 0
+  log_step: 450
+  synth_step: 1850
+  val_step: 5000
+  save_step: 5000

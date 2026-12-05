@@ -12,6 +12,9 @@ from tqdm import tqdm
 
 import audio as Audio
 
+# Mel frames vs. sum of the durations: rounding of the alignment times and the STFT padding
+MAX_FRAME_DIFF = 3
+
 
 class PreProcessor:
     def __init__(self, config):
@@ -75,13 +78,13 @@ class PreProcessor:
                 tg_path = os.path.join(
                     self.text_grid_dir, speaker, "{}.TextGrid".format(basename)
                 )
-                if os.path.exists(tg_path):
-                    ret = self.process_utterance(speaker, basename)
-                    if ret is None:
-                        continue
-                    else:
-                        info, pitch, energy, n = ret
-                    out.append(info)
+                if not os.path.exists(tg_path):
+                    continue
+                ret = self.process_utterance(speaker, basename)
+                if ret is None:
+                    continue
+                info, pitch, energy, n = ret
+                out.append(info)
 
                 if len(pitch) > 0:
                     pitch_scaler.partial_fit(pitch.reshape((-1, 1)))
@@ -89,6 +92,10 @@ class PreProcessor:
                     energy_scaler.partial_fit(energy.reshape((-1, 1)))
 
                 n_frames += n
+
+        # A whole dataset without pauses means the silences got lost in the alignment
+        if out and not any(" sp " in info for info in out):
+            raise RuntimeError("No sp phones in the dataset, check the silences in the TextGrids")
 
         print("Computing statistic quantities ...")
         # Perform normalization if necessary
@@ -161,7 +168,8 @@ class PreProcessor:
         )
 
         # Get alignments
-        textgrid = tgt.io.read_textgrid(tg_path)
+        # MFA writes silences as empty intervals, by default tgt drops them
+        textgrid = tgt.io.read_textgrid(tg_path, include_empty_intervals=True)
         phone, duration, start, end = self.get_alignment(
             textgrid.get_tier_by_name("phones")
         )
@@ -170,13 +178,13 @@ class PreProcessor:
             return None
 
         # Read and trim wav files
-        wav, _ = librosa.load(wav_path)
+        wav, _ = librosa.load(wav_path, sr=self.sampling_rate)
         wav = wav[
             int(self.sampling_rate * start) : int(self.sampling_rate * end)
         ].astype(np.float32)
 
         # Read raw text
-        with open(text_path, "r") as f:
+        with open(text_path, "r", encoding="utf-8") as f:
             raw_text = f.readline().strip("\n")
 
         # Compute fundamental frequency
@@ -193,6 +201,10 @@ class PreProcessor:
 
         # Compute mel-scale spectrogram and energy
         mel_spectrogram, energy = Audio.tools.get_mel_from_wav(wav, self.STFT)
+        if abs(mel_spectrogram.shape[1] - sum(duration)) > MAX_FRAME_DIFF:
+            raise ValueError(
+                f"{basename}: {mel_spectrogram.shape[1]} mel frames, but durations sum to {sum(duration)}"
+            )
         mel_spectrogram = mel_spectrogram[:, : sum(duration)]
         energy = energy[: sum(duration)]
 
@@ -252,7 +264,7 @@ class PreProcessor:
         )
 
     def get_alignment(self, tier):
-        sil_phones = ["sil", "sp", "spn"]
+        sil_phones = ["sil", "sp", "spn", ""] # "" = empty interval, how MFA writes silences
 
         phones = []
         durations = []
@@ -276,7 +288,7 @@ class PreProcessor:
                 end_idx = len(phones)
             else:
                 # For silent phones
-                phones.append(p)
+                phones.append(p or "sp")
 
             durations.append(
                 int(

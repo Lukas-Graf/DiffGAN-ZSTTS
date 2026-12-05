@@ -6,18 +6,19 @@ Written in pylint standard.
 """
 import os
 import argparse
+from typing import Any
 
 import yaml
-from tqdm import tqdm
 import torch
-from torch.utils.data import DataLoader
+from torch import nn
+from torch.utils.data import DataLoader, Subset
 
-
-from evaluate import evaluate
-from data.DataPipeline import LibriTTSDataset
+from modules.CollateFN import Collate_FN
+from modules.Dataset import DatasetFull
 from modules.Loss import Loss
-from utils.model import get_models
-from utils.tools import to_device, detach_all, log, init_logger
+from utils.model import (get_models, evaluate, synth_one_sample, save_step, get_vocoder,
+                         generator_inputs, discriminate, discriminator_loss, inference_clips)
+from utils.tools import to_device, log, init_logger, get_train_params
 
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -35,174 +36,178 @@ def train(user_args, configs: tuple):
     print("Prepare configs ...\n")
     preprocess_config, model_config, train_config = configs
 
-    # Load dataset
-    print("Loading training dataset ...\n")
-    dataset = LibriTTSDataset(
-        "train.txt", preprocess_config, train_config, sort=True, drop_last=True
-    )
+    # Load vocoder -> hifigan here
+    print("Load vocoder ... (HIFIGAN)")
+    vocoder = get_vocoder(model_config)
 
-    batch_size = train_config["dataset"]["batch_size"]
-    group_size = train_config["dataset"]["group_size"]
-    assert batch_size * group_size < len(dataset)
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size * group_size,
-        shuffle=True,
-        collate_fn=dataset.collate_fn,
-    )
-
+    # Load datasets
+    max_ref_len = model_config["max_seq_len"]
+    _, train_loader = prep_dataloaders(train_config, preprocess_config, True, "train", max_ref_len)
+    # Validation sets only have the split "train"; one loader per language for per-language losses
+    val_dataset, val_loaders = prep_val_loaders(train_config, preprocess_config, "train", max_ref_len)
+    # Fixed texts and reference voices for the inference clips of every val step (EN, DE, cross-lingual)
+    clips = inference_clips(val_dataset, max_ref_len)
+    
     # Init logger
-    print("Initializing Loggers ...\n")
     train_logger, val_logger, train_log_path, val_log_path = init_logger(train_config)
 
-    # Load models
-    print("Initializing Models and Optimizers ...\n")
-    generator, discriminator, optimizer_g, optimizer_d = get_models(
+    # Load models and loss
+    generator, discriminator, optimizer_g, optimizer_d, scheduler_g, scheduler_d = get_models(
         preprocess_config, model_config, train_config,
-        DEVICE, user_args.restore_step, is_training=True
+        DEVICE, user_args.restore_step, train=True, init_from=user_args.init_from
     )
-    loss_fn = Loss(preprocess_config).to(DEVICE)
+    loss_fn = Loss(preprocess_config, model_config).to(DEVICE)
 
     # train params
-    epoch=1
-    step = user_args.restore_step + 1
-    val_step = train_config["step"]["val_step"]
-    save_step = train_config["step"]["save_step"]
-    log_step = train_config["step"]["log_step"]
-    total_step = train_config["step"]["total_step"]
-
-    outer_bar = tqdm(total=total_step, desc="Training", position=0)
-    outer_bar.n = user_args.restore_step
-    outer_bar.update()
+    t_params = get_train_params(train_config, user_args)
+    grad_clip_thresh = train_config["grad_clip_thresh"]
+    step = t_params["step"]
     while True:
-        inner_bar = tqdm(total=len(loader), desc="Epoch {}".format(epoch), position=1)
-        for batchs in loader:
-            for batch in batchs:
+        print(f"\nEpoch: {t_params['epoch']}")
+        print(60*"-")
+        for batch in train_loader:
+            batch = to_device(batch, DEVICE)
+            is_warmup = step <= t_params["warmup"]
 
-                batch = to_device(batch, DEVICE)
-                speakers = batch[2]
-                mels = batch[6]
+            # Generator forward
+            pred_gen: dict[str, Any] = generator(**generator_inputs(batch))
 
-                # Gen forw
-                predictions_gen = generator(*(batch[2:]))
-
-                # Unpack G outputs required to construct Discriminator inputs
-                pred_x0 = predictions_gen[0]   # [B, T, F]
-                x_t = predictions_gen[11]      # [B,T , F]
-                t = predictions_gen[12]        # [B]
-
-                # Obtain embeddings for Discriminator
-                t_emb = generator.decoder.pos_emb(t)
-                s_emb = generator.speaker_emb(speakers)
-
-                # Construct real & fake x_{t-1}
-                t_minus_1 = torch.clamp(t - 1, min=0)
-                real_x_t_minus_1, _ = generator.diffusion_process.q_sample(x_0=mels, t=t_minus_1)
-                fake_x_t_minus_1, _ = generator.diffusion_process.q_sample(x_0=pred_x0, t=t_minus_1)
-
-                # Update Discriminator
+            # Update Discriminator with detached generator outputs (L_D, Eq. 18)
+            d_real = d_fake = None
+            if not is_warmup:
+                loss_d = discriminator_loss(
+                    loss_fn, *discriminate(discriminator, batch, pred_gen, detach=True)
+                )
                 optimizer_d.zero_grad()
-
-                # All inputs are B, Seq, C now
-                # Detach gen output
-                x_t_d = x_t.detach()
-                t_emb_d = t_emb.detach()
-                s_emb_d = s_emb.detach()
-                fake_x_t_minus_1_d = fake_x_t_minus_1.detach()
-
-                # Preds from discriminator
-                predictions_disc_real = discriminator(x_t_d, real_x_t_minus_1, t_emb_d, s_emb_d)
-                predictions_disc_fake_d = discriminator(x_t_d, fake_x_t_minus_1_d, t_emb_d, s_emb_d)
-
-                # Compute L_D with detached predictions_gen
-                predictions_gen_detached = detach_all(predictions_gen)
-
-                _, loss_d, _ = loss_fn(
-                    inputs=batch,
-                    predictions_gen=predictions_gen_detached,
-                    predictions_disc_real=predictions_disc_real,
-                    predictions_disc_fake=predictions_disc_fake_d,
-                )
-
                 loss_d.backward()
+                nn.utils.clip_grad_norm_(discriminator.parameters(), grad_clip_thresh)
                 optimizer_d.step()
+                scheduler_d.step()
 
-                # Update Generator
-                optimizer_g.zero_grad()
+                # Discriminator outputs with gradients into the generator for L_adv / L_fm
+                d_real, d_fake = discriminate(discriminator, batch, pred_gen)
 
-                predictions_disc_fake_g = discriminator(x_t, fake_x_t_minus_1, t_emb, s_emb)
-                predictions_disc_real_detached = detach_all(predictions_disc_real)
+            # Update Generator (L_G, Eq. 11)
+            loss_g, loss_dict = loss_fn(batch, pred_gen, d_real, d_fake)
+            if not is_warmup:
+                loss_dict["d_loss"] = loss_d.item()
+            optimizer_g.zero_grad()
+            loss_g.backward()
+            nn.utils.clip_grad_norm_(generator.parameters(), grad_clip_thresh)
+            optimizer_g.step()
+            scheduler_g.step()
 
-                # Compute L_G using the original
-                loss_g, _, loss_dict = loss_fn(
-                    inputs=batch,
-                    predictions_gen=predictions_gen,
-                    predictions_disc_real=predictions_disc_real_detached,
-                    predictions_disc_fake=predictions_disc_fake_g,
+            if step % t_params["save_step"] == 0:
+                save_step(
+                    step, {"generator":generator, "discriminator":discriminator},
+                    {"generator":optimizer_g, "discriminator":optimizer_d},
+                    {"generator":scheduler_g, "discriminator":scheduler_d},
+                    train_config, is_warmup
+                )
+            
+            if step % t_params["val_step"] == 0:
+                # Pass models tuple to evaluate
+                models = (generator, discriminator, loss_fn)
+                message = evaluate(
+                    models, val_loaders, step, val_logger,
+                    preprocess_config, model_config, is_warmup, vocoder, inference=clips
                 )
 
-                loss_g.backward()
-                optimizer_g.step()
+                with open(os.path.join(val_log_path, "log.txt"), "a") as f:
+                    f.write(message + "\n")
+                print(message)
 
-                if step % val_step == 0:
-                    # Pass models tuple to evaluate
-                    models = (generator, discriminator, loss_fn)
-                    message = evaluate(models, step, configs, val_logger, vocoder=None)
+            if step % t_params["synth_step"] == 0:
+                _meta_dict: dict = synth_one_sample(
+                    batch,
+                    pred_gen,
+                    vocoder,
+                    preprocess_config,
+                    model_config,
+                    train_logger,
+                    step,
+                    "Training"
+                )
 
-                    with open(os.path.join(val_log_path, "log.txt"), "a") as f:
-                        f.write(message + "\n")
-                    
-                    outer_bar.write(message)
+            if step % t_params["log_step"] == 0:
+                formatted_losses = " | ".join(
+                    [f"{k}: {v:.2f}" for k, v in loss_dict.items()]
+                )
+                message = f"Training Step {step}: {formatted_losses}"
 
-                if step % log_step == 0:
-                    losses = [l for l in loss_dict.values()]
-                    message1 = f"Step {step}/{total_step}, "
-                    message2 = f"Generator Loss: {losses[0]}, Discriminator Loss: {losses[1]}, Mel Reconstruction Loss {losses[6]}"
+                with open(os.path.join(train_log_path, "log.txt"), "a") as f:
+                    f.write(f"{message}\n")
+                print(message)
+                log(train_logger, step, losses=loss_dict)
+                train_logger.add_scalar("LR/generator", scheduler_g.get_last_lr()[0], step)
+                train_logger.add_scalar("LR/discriminator", scheduler_d.get_last_lr()[0], step)
 
-                    with open(os.path.join(train_log_path, "log.txt"), "a") as f:
-                        f.write(message1 + message2 + "\n")
+            if step == t_params["total_step"]:
+                return
+            step += 1
 
-                    outer_bar.write(message1 + message2)
+        t_params["epoch"] += 1
 
-                    log(train_logger, step, losses=losses)
 
-                if step % save_step == 0:
-                    # Save generator only i think?
-                    torch.save(
-                        {
-                            "model": generator.state_dict(),
-                            "optimizer": optimizer_g.state_dict()
-                        },
-                        os.path.join(
-                            train_config["path"]["ckpt_path"],
-                            f"generator_{step}.pth.tar"
-                        )
-                    )
+def prep_dataloaders(train_config, preprocess_config,
+                     train: bool, split: str, max_ref_len=None):
+    print(f"Initializing {'train' if train else 'validation'} loader ...")
+    # Multilingual: list of sources (merged, speaker IDs shifted), else a single HF name
+    ds_config = train_config["dataset"]
+    if train:
+        sources = ds_config.get("sources", ds_config.get("name"))
+    else:
+        sources = ds_config.get("val_sources", ds_config.get("val_name"))
+    batch_size = ds_config["batch_size"]
 
-                    # Discriminator, maybe we need it later
-                    torch.save(
-                        {
-                            "model" : discriminator.state_dict(),
-                            "optimizer" : optimizer_d.state_dict()
-                        },
-                        os.path.join(
-                            train_config["path"]["ckpt_path"],
-                            f"discriminator_{step}.pth.tar"
-                        )
-                    )
+    dataset = DatasetFull(
+        sources, preprocess_config,
+        split=split
+    )
 
-                if step == total_step:
-                    quit()
-                step += 1
-                outer_bar.update(1)
+    collate_fn = Collate_FN(sort=train, max_ref_len=max_ref_len)
 
-            inner_bar.update(1)
-        epoch += 1
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=train,
+        num_workers=2,
+        drop_last=train,
+        collate_fn=collate_fn
+    )
 
+    return dataset, loader
+
+def prep_val_loaders(train_config, preprocess_config, split: str, max_ref_len=None):
+    """
+    Validation: one merged DatasetFull (same speaker IDs as a single loader) and one DataLoader
+    per source language (rows of dataset.source_ranges), so the losses can be logged per language.
+    """
+    dataset, _ = prep_dataloaders(train_config, preprocess_config, False, split, max_ref_len)
+    collate_fn = Collate_FN(sort=False, max_ref_len=max_ref_len)
+    loaders = {
+        language: DataLoader(
+            Subset(dataset, range(start, end)),
+            batch_size=train_config["dataset"]["batch_size"],
+            shuffle=False,
+            num_workers=2,
+            drop_last=False,
+            collate_fn=collate_fn,
+        )
+        for language, start, end in dataset.source_ranges
+    }
+    return dataset, loaders
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--restore_step", type=int, default=0)
+    parser.add_argument(
+        "--init_from",
+        type=str,
+        default=None,
+        help="dir with generator_init/discriminator_init.pth.tar (utils/convert_checkpoint.py), "
+             "loads the weights and starts at step 0 with fresh optimizers",
+    )
     parser.add_argument(
         "-p",
         "--preprocess_config",
@@ -234,4 +239,4 @@ if __name__ == "__main__":
     configs_tuple = (p_config, m_config, t_config)
 
     train(args, configs_tuple)
-    # python train.py -p config/preprocess.yaml -m config/model.yaml -t config/train.yaml
+    # python train.py -p config/libri-360/preprocess.yaml -m config/libri-360/model.yaml -t config/libri-360/train.yaml --restore_step 45000

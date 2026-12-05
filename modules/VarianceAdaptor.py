@@ -2,9 +2,6 @@
 Hold the VarianceAdaptor for DiffGAN-ZSTTS.
 Most of the code is from FastSpeech2:
     - https://github.com/ming024/FastSpeech2/blob/master/model/modules.py
-
-File is written in PyLint
-@author: Lukas Graf
 """
 import os
 import json
@@ -14,47 +11,35 @@ import numpy as np
 import torch
 from torch import nn
 
-from modules.helper import Conv1dAutoTranspose
 from utils.tools import pad, get_mask_from_lengths
 
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
 class VarianceAdaptor(nn.Module):
-    """
-    The variance adaptor aims to add variance information (e.g., duration, pitch,
-    energy, etc.) to the phoneme hidden sequence, which can provide enough information
-    to predict variant speech for the one-to-many mapping problem in TTS
+    """Variance Adaptor"""
 
-    Attributes:
-        preprocess_config (dict): Config with all preprocessing infos
-        model_config (dict): Config with all model infos
-    """
-    def __init__(self, preprocess_config: dict, model_config: dict) -> None:
-        super().__init__()
-        # Initialization of models
+    def __init__(self, preprocess_config, model_config):
+        super(VarianceAdaptor, self).__init__()
         self.duration_predictor = VariancePredictor(model_config)
         self.length_regulator = LengthRegulator()
         self.pitch_predictor = VariancePredictor(model_config)
         self.energy_predictor = VariancePredictor(model_config)
 
-        # Get params from config
-        self.pitch_feature_level = preprocess_config["preprocessing"]["pitch"]["feature"]
-        self.energy_feature_level = preprocess_config["preprocessing"]["energy"]["feature"]
+        self.pitch_feature_level = preprocess_config["preprocessing"]["pitch"][
+            "feature"
+        ]
+        self.energy_feature_level = preprocess_config["preprocessing"]["energy"][
+            "feature"
+        ]
         assert self.pitch_feature_level in ["phoneme_level", "frame_level"]
         assert self.energy_feature_level in ["phoneme_level", "frame_level"]
 
-        pitch_quantization = model_config["variance_adaptor"]["pitch_quantization"]
-        energy_quantization = model_config["variance_adaptor"]["energy_quantization"]
-        n_bins = model_config["variance_adaptor"]["n_bins"]
+        pitch_quantization = model_config["variance_embedding"]["pitch_quantization"]
+        energy_quantization = model_config["variance_embedding"]["energy_quantization"]
+        n_bins = model_config["variance_embedding"]["n_bins"]
         assert pitch_quantization in ["linear", "log"]
         assert energy_quantization in ["linear", "log"]
         with open(
-            os.path.join(
-                preprocess_config["path"]["preprocessed_path"],
-                "stats.json"
-            ),
-            encoding="utf-8"
+            os.path.join(model_config["meta_jsons_path"], "stats.json")
         ) as f:
             stats = json.load(f)
             pitch_min, pitch_max = stats["pitch"][:2]
@@ -86,25 +71,13 @@ class VarianceAdaptor(nn.Module):
             )
 
         self.pitch_embedding = nn.Embedding(
-            n_bins, model_config["diffusion_decoder"]["hidden_dim"]
+            n_bins, model_config["transformer"]["encoder_hidden"]
         )
         self.energy_embedding = nn.Embedding(
-            n_bins, model_config["diffusion_decoder"]["hidden_dim"]
+            n_bins, model_config["transformer"]["encoder_hidden"]
         )
 
     def get_pitch_embedding(self, x, target, mask, control):
-        """
-        Predicts pitch and projects it (or ground truth target) to dense embeddings.
-
-        Parameters:
-            x (Tensor): Encoder outputs
-            target (Tensor): Ground-truth pitch (Hz/log-Hz) for training
-            mask (Tensor): Sequence padding mask, shape
-            control (float): Pitch scaling factor for inference control
-
-        Returns:
-            tuple[Tensor, Tensor]: predicted_pitch, pitch_embeddings
-        """
         prediction = self.pitch_predictor(x, mask)
         if target is not None:
             embedding = self.pitch_embedding(torch.bucketize(target, self.pitch_bins))
@@ -116,18 +89,6 @@ class VarianceAdaptor(nn.Module):
         return prediction, embedding
 
     def get_energy_embedding(self, x, target, mask, control):
-        """
-        Predicts energy and projects it (or ground truth target) to dense embeddings.
-
-        Parameters:
-            x (Tensor): Encoder outputs
-            target (Tensor): Ground-truth energy (dB) for training
-            mask (Tensor): Sequence padding mask
-            control (float): Energy scaling factor for inference control
-
-        Returns:
-            tuple[Tensor, Tensor]: predicted_energy, energy_embeddings
-        """
         prediction = self.energy_predictor(x, mask)
         if target is not None:
             embedding = self.energy_embedding(torch.bucketize(target, self.energy_bins))
@@ -151,33 +112,14 @@ class VarianceAdaptor(nn.Module):
         e_control=1.0,
         d_control=1.0,
     ):
-        """
-        Adapts encoder outputs with duration, pitch, and energy embeddings for decoding.
 
-        Parameters:
-            x (Tensor): Encoder outputs
-            src_mask (Tensor): Phoneme sequence padding mask
-            mel_mask (Tensor, optional): Mel-spectrogram sequence padding mask
-            max_len (int, optional): Maximum mel-spectrogram frame length in the batch
-            pitch_target (Tensor, optional): Ground-truth pitch target for training
-            energy_target (Tensor, optional): Ground-truth energy target for training
-            duration_target (Tensor, optional): Ground-truth phoneme duration target for training
-            p_control (float): Pitch scaling factor for inference control
-            e_control (float): Energy scaling factor for inference control
-            d_control (float): Duration/speed scaling factor for inference control
-
-        Returns:
-            tuple: x, pitch_predictions, energy_predictions,
-                log_duration_predictions, duration_mel_lengths, mel_masks
-        """
-        pitch_prediction, energy_prediction = None, None
         log_duration_prediction = self.duration_predictor(x, src_mask)
         if self.pitch_feature_level == "phoneme_level":
             pitch_prediction, pitch_embedding = self.get_pitch_embedding(
                 x, pitch_target, src_mask, p_control
             )
             x = x + pitch_embedding
-
+        if self.energy_feature_level == "phoneme_level":
             energy_prediction, energy_embedding = self.get_energy_embedding(
                 x, energy_target, src_mask, e_control
             )
@@ -199,7 +141,7 @@ class VarianceAdaptor(nn.Module):
                 x, pitch_target, mel_mask, p_control
             )
             x = x + pitch_embedding
-
+        if self.energy_feature_level == "frame_level":
             energy_prediction, energy_embedding = self.get_energy_embedding(
                 x, energy_target, mel_mask, e_control
             )
@@ -216,27 +158,59 @@ class VarianceAdaptor(nn.Module):
         )
 
 
+class LengthRegulator(nn.Module):
+    """Length Regulator"""
+
+    def __init__(self):
+        super(LengthRegulator, self).__init__()
+
+    def LR(self, x, duration, max_len):
+        output = list()
+        mel_len = list()
+        for batch, expand_target in zip(x, duration):
+            expanded = self.expand(batch, expand_target)
+            output.append(expanded)
+            mel_len.append(expanded.shape[0])
+
+        if max_len is not None:
+            output = pad(output, max_len)
+        else:
+            output = pad(output)
+
+        return output, torch.LongTensor(mel_len).to(x.device)
+
+    def expand(self, batch, predicted):
+        out = list()
+
+        for i, vec in enumerate(batch):
+            expand_size = predicted[i].item()
+            out.append(vec.expand(max(int(expand_size), 0), -1))
+        out = torch.cat(out, 0)
+
+        return out
+
+    def forward(self, x, duration, max_len):
+        output, mel_len = self.LR(x, duration, max_len)
+        return output, mel_len
+
 class VariancePredictor(nn.Module):
-    """
-    Duration, Pitch and Energy Predictor Block used in Variance Adaptor
-    """
+    """Duration, Pitch and Energy Predictor"""
+
     def __init__(self, model_config):
-        super().__init__()
+        super(VariancePredictor, self).__init__()
 
-        # Read params from config
-        self.input_size = model_config["phoneme_encoder"]["hidden_dim"]
-        self.filter_size = model_config["variance_adaptor"]["filter_size"]
-        self.kernel = model_config["variance_adaptor"]["kernel_size"]
-        self.conv_output_size = self.filter_size
-        self.dropout = model_config["variance_adaptor"]["dropout"]
+        self.input_size = model_config["transformer"]["encoder_hidden"]
+        self.filter_size = model_config["variance_predictor"]["filter_size"]
+        self.kernel = model_config["variance_predictor"]["kernel_size"]
+        self.conv_output_size = model_config["variance_predictor"]["filter_size"]
+        self.dropout = model_config["variance_predictor"]["dropout"]
 
-        # Model structure
         self.conv_layer = nn.Sequential(
             OrderedDict(
                 [
                     (
                         "conv1d_1",
-                        Conv1dAutoTranspose(
+                        Conv(
                             self.input_size,
                             self.filter_size,
                             kernel_size=self.kernel,
@@ -248,7 +222,7 @@ class VariancePredictor(nn.Module):
                     ("dropout_1", nn.Dropout(self.dropout)),
                     (
                         "conv1d_2",
-                        Conv1dAutoTranspose(
+                        Conv(
                             self.filter_size,
                             self.filter_size,
                             kernel_size=self.kernel,
@@ -265,16 +239,6 @@ class VariancePredictor(nn.Module):
         self.linear_layer = nn.Linear(self.conv_output_size, 1)
 
     def forward(self, encoder_output, mask):
-        """
-        Predicts variance values (pitch, energy, or duration) from hidden representations.
-
-        Parameters:
-            x (Tensor): Hidden representation from encoder/Conv layers
-            mask (Tensor): Sequence padding mask
-
-        Returns:
-            Tensor: Predicted variance values per frame/phoneme
-        """
         out = self.conv_layer(encoder_output)
         out = self.linear_layer(out)
         out = out.squeeze(-1)
@@ -284,70 +248,47 @@ class VariancePredictor(nn.Module):
 
         return out
 
-
-class LengthRegulator(nn.Module):
+class Conv(nn.Module):
     """
-    Length Regulator
+    Convolution Module
     """
-    def __init__(self):
-        super().__init__()
 
-    def length_regulate(self, x, duration, max_len):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size=1,
+        stride=1,
+        padding=0,
+        dilation=1,
+        bias=True,
+        w_init="linear",
+    ):
         """
-        Expands sequence representations based on durations and pads them to equal length.
-
-        Parameters:
-            x (Tensor): Hidden representations from the encoder
-            duration (Tensor): Integer durations (target or rounded predicted) for frame expansion
-            max_len (int, optional): Target length to pad sequences to in the batch
-
-        Returns:
-            tuple[Tensor, Tensor]: Expanded and padded tensor, mel-spectrogram frame lengths
+        :param in_channels: dimension of input
+        :param out_channels: dimension of output
+        :param kernel_size: size of kernel
+        :param stride: size of stride
+        :param padding: size of padding
+        :param dilation: dilation rate
+        :param bias: boolean. if True, bias is included.
+        :param w_init: str. weight inits with xavier initialization.
         """
-        output = []
-        mel_len = []
-        for batch, expand_target in zip(x, duration):
-            expanded = self.expand(batch, expand_target)
-            output.append(expanded)
-            mel_len.append(expanded.shape[0])
+        super(Conv, self).__init__()
 
-        if max_len is not None:
-            output = pad(output, max_len)
-        else:
-            output = pad(output)
+        self.conv = nn.Conv1d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            bias=bias,
+        )
 
-        return output, torch.LongTensor(mel_len).to(DEVICE)
+    def forward(self, x):
+        x = x.contiguous().transpose(1, 2)
+        x = self.conv(x)
+        x = x.contiguous().transpose(1, 2)
 
-    def expand(self, batch, predicted):
-        """
-        Repeats individual phoneme hidden vectors according to their predicted/target durations.
-
-        Parameters:
-            batch (Tensor): Hidden vectors for a single sentence
-            predicted (Tensor): Sequence of duration lengths per phoneme
-
-        Returns:
-            Tensor: Time-expanded representations for a single sample
-        """
-        out = []
-        for i, vec in enumerate(batch):
-            expand_size = predicted[i].item()
-            out.append(vec.expand(max(int(expand_size), 0), -1))
-        out = torch.cat(out, 0)
-
-        return out
-
-    def forward(self, x, duration, max_len):
-        """
-        Expands phoneme sequences to align with mel-spectrogram time frames.
-
-        Parameters:
-            x (Tensor): Encoder hidden outputs
-            duration (Tensor): Integer phoneme durations
-            max_len (int, optional): Maximum target frame length in the batch
-
-        Returns:
-            tuple[Tensor, Tensor]: Expanded hidden outputs, sequence frame lengths
-        """
-        output, mel_len = self.length_regulate(x, duration, max_len)
-        return output, mel_len
+        return x

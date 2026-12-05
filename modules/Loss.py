@@ -1,231 +1,168 @@
-"""
-Defines the loss calculation for the model
-
-File is written in PyLint
-@author: Lukas Graf
-"""
-
 import torch
-from torch import nn
+import torch.nn as nn
 import torch.nn.functional as F
-from pytorch_msssim import ssim # SSIM loss
+from pytorch_msssim import ssim
+
+
+def get_lsgan_losses_fn():
+
+    def jcu_loss_fn(logit_cond, logit_uncond, label_fn, mask=None):
+        cond_loss = F.mse_loss(logit_cond, label_fn(logit_cond), reduction="none" if mask is not None else "mean")
+        cond_loss = (cond_loss * mask).sum() / mask.sum() if mask is not None else cond_loss
+        uncond_loss = F.mse_loss(logit_uncond, label_fn(logit_uncond), reduction="none" if mask is not None else "mean")
+        uncond_loss = (uncond_loss * mask).sum() / mask.sum() if mask is not None else uncond_loss
+        return 0.5 * (cond_loss + uncond_loss)
+
+    def d_loss_fn(r_logit_cond, r_logit_uncond, f_logit_cond, f_logit_uncond, mask=None):
+        r_loss = jcu_loss_fn(r_logit_cond, r_logit_uncond, torch.ones_like, mask)
+        f_loss = jcu_loss_fn(f_logit_cond, f_logit_uncond, torch.zeros_like, mask)
+        return r_loss, f_loss
+
+    def g_loss_fn(f_logit_cond, f_logit_uncond, mask=None):
+        f_loss = jcu_loss_fn(f_logit_cond, f_logit_uncond, torch.ones_like, mask)
+        return f_loss
+
+    return d_loss_fn, g_loss_fn
+
 
 class Loss(nn.Module):
     """
-    TBD
+    Generator loss of DiffGAN-ZSTTS (paper Eq. 11 - 17):
+        L_G = L_recon + L_style + L_adv + L_fm
+        L_recon = L_mel + L_VR (pitch, energy, log-duration)
+        L_style = CE(frame-level phonemes of ref) + CE(speaker of every local encoding)
+    The ZSTTS paper uses 1 - SSIM, MSE and weight 1 for every term. The configs default to the
+    DiffGAN-TTS training setup instead (see CHANGES.md): L1 mel / pitch / energy, variance weights
+    0.1, sentence-duration loss and the adaptive feature matching weight L_recon / L_fm.
+    The discriminator loss (Eq. 18) is available via self.d_loss_fn.
     """
-    def __init__(self, preprocess_config) -> None:
+    def __init__(self, preprocess_config, model_config):
         super().__init__()
         self.pitch_feature_level = preprocess_config["preprocessing"]["pitch"]["feature"]
         self.energy_feature_level = preprocess_config["preprocessing"]["energy"]["feature"]
+        lambdas = model_config["loss_lambda"]
+        self.mel_loss_type = lambdas["mel_loss"] # "l1" | "ssim"
+        self.variance_loss_fn = {"l1": F.l1_loss, "mse": F.mse_loss}[lambdas["variance_loss"]]
+        self.lambda_mel = lambdas["lambda_mel"]
+        self.lambda_duration = lambdas["lambda_duration"]
+        self.lambda_pitch = lambdas["lambda_pitch"]
+        self.lambda_energy = lambdas["lambda_energy"]
+        self.lambda_sent_dur = lambdas["lambda_sent_dur"]
+        self.lambda_style = lambdas["lambda_style"]
+        self.lambda_adv = lambdas["lambda_adv"]
+        self.lambda_fm = lambdas["lambda_fm"] # number or "adaptive"
 
-        # Define loss functions
         self.mse_loss = nn.MSELoss()
-        self.cross_entropy_cnt = nn.CrossEntropyLoss(ignore_index=0)
-        self.cross_entropy_spk = nn.CrossEntropyLoss()
+        self.phn_ce_loss = nn.CrossEntropyLoss(ignore_index=0) # 0 = padding
+        self.spk_ce_loss = nn.CrossEntropyLoss()
+        self.d_loss_fn, self.g_loss_fn = get_lsgan_losses_fn()
 
-    def forward(self, inputs, predictions_gen, predictions_disc_real,
-                predictions_disc_fake):
+    def forward(self, batch, pred, d_real=None, d_fake=None, validation=False):
         """
-        TBD
+        Parameters:
+            batch (dict): Batch from Collate_FN (on device)
+            pred (dict): Output of the Generator
+            d_real / d_fake (tuple): (cond_feats, uncond_feats) of the Discriminator,
+                None during warmup -> no adversarial / feature matching loss
+            validation (bool): Leave out the speaker classification loss, the validation
+                speakers are unseen and not part of the classifier's classes
         """
-        # Ground Truth from dataset
-        # texts variable from input is also padded
-        (
-            speakers,
-            texts,
-            _texts_lengths,
-            _max_text_lengths,
-            mel_targets,
-            _mel_lengths,
-            _max_mel_lengths,
-            pitch_targets,
-            energy_targets,
-            duration_targets,
-        ) = inputs[2:]
+        src_masks = ~pred["text_masks"]
+        mel_masks = ~pred["mel_masks"]
 
-        # Predictions from generator
-        (
-            mel_pred,
-            phone_logits,
-            spk_logits,
-            p_pred,
-            e_pred,
-            log_dur_pred,
-            _dur_rounded,
-            text_masks,
-            mel_masks,
-            _texts_lengths,
-            _mel_lengths,
-            *_
-        ) = predictions_gen
-
-        # Predictions from discriminator
-        real_uncond, real_cond, real_feature = predictions_disc_real
-        fake_uncond, fake_cond, fake_feature = predictions_disc_fake
-
-        # Postprocessing with masks
-        text_masks = ~text_masks
-        mel_masks = ~mel_masks
-        log_duration_targets = torch.log(duration_targets.float() + 1)
-        mel_targets = mel_targets[:, : mel_masks.shape[1], :]
-        mel_masks = mel_masks[:, :mel_masks.shape[1]]
-
-        log_duration_targets.requires_grad = False
-        pitch_targets.requires_grad = False
-        energy_targets.requires_grad = False
-        mel_targets.requires_grad = False
-
-        # I am not quite sure if the other modules only support frame or both level
-        if self.pitch_feature_level == "phoneme_level":
-            p_pred = p_pred.masked_select(text_masks)
-            pitch_targets = pitch_targets.masked_select(text_masks)
-        elif self.pitch_feature_level == "frame_level":
-            p_pred = p_pred.masked_select(mel_masks)
-            pitch_targets = pitch_targets.masked_select(mel_masks)
-
-        if self.energy_feature_level == "phoneme_level":
-            e_pred = e_pred.masked_select(text_masks)
-            energy_targets = energy_targets.masked_select(text_masks)
-        if self.energy_feature_level == "frame_level":
-            e_pred = e_pred.masked_select(mel_masks)
-            energy_targets = energy_targets.masked_select(mel_masks)
-
-        log_dur_pred = log_dur_pred.masked_select(text_masks)
-        log_duration_targets = log_duration_targets.masked_select(text_masks)
-
-        # Variance Adaptor Loss -> L_VR
-        pitch_loss = self.mse_loss(p_pred, pitch_targets)
-        energy_loss = self.mse_loss(e_pred, energy_targets)
-        duration_loss = self.mse_loss(log_dur_pred, log_duration_targets)
-        L_VR = pitch_loss + energy_loss + duration_loss
-
-        # Reconstruction Loss of Mel-Spectrogram -> L_recon
-        mask = mel_masks.unsqueeze(-1)  # [B, T, 1]
-        mel_pred_masked = mel_pred * mask
-        mel_targets_masked = mel_targets * mask
-        # 4d for SSIM
-        mel_pred_ssim = mel_pred_masked.unsqueeze(1)    # [B, 1, T, 80]
-        mel_targets_ssim = mel_targets_masked.unsqueeze(1) # [B, 1, T, 80]
-        #dynamic data range
-        data_range = (mel_targets.max() - mel_targets.min()).clamp(min=1.0).item()
-        L_mel = 1.0 - ssim(X=mel_pred_ssim, Y=mel_targets_ssim, data_range=data_range)
-        L_recon = L_mel + L_VR
-
-        # Loss from classifiers in CDFSE module -> L_style
-        phone_targets_down = self.calc_phone_targets(
-            texts=texts,
-            duration_targets=duration_targets,
-            phone_logits_size=phone_logits.size(1)
+        # Variance reconstruction loss L_VR (Eq. 14)
+        p_loss = self.feature_loss(
+            pred["p_pred"], batch["p_targets"], self.pitch_feature_level, src_masks, mel_masks
         )
-        L_cont = self.cross_entropy_cnt(
-            phone_logits.view(-1, phone_logits.size(-1)),
-            phone_targets_down.view(-1)
+        e_loss = self.feature_loss(
+            pred["e_pred"], batch["e_targets"], self.energy_feature_level, src_masks, mel_masks
         )
-        L_speaker = self.cross_entropy_spk(spk_logits, speakers)
-        L_style = L_cont + L_speaker
+        d_loss, sent_d_loss = self.duration_loss(pred["log_duration_pred"], batch["d_targets"], src_masks)
 
-        # Adverserial Loss -> L_adv
-        L_adv = self.compute_generator_adv_loss(fake_uncond, fake_cond)
-
-        # Feature matching loss L_fm
-        L_fm = self.compute_feature_matching_loss(real_feature, fake_feature)
-
-        # Total generator loss -> L_G
-        L_G = L_recon + L_style + L_adv + L_fm
-
-        # Discriminator Loss
-        L_D = self.compute_discriminator_loss(
-            real_uncond, real_cond, fake_uncond, fake_cond
+        # Mel loss (Eq. 13), predicted_x0 is already denormalized by the generator
+        mel_targets = batch["mels"][:, :mel_masks.shape[1], :]
+        if self.mel_loss_type == "ssim":
+            mel_loss = self.ssim_loss(pred["predicted_x0"], mel_targets, mel_masks)
+        else:
+            mel_loss = self.l1_mel_loss(pred["predicted_x0"], mel_targets, mel_masks)
+        recon_loss = (
+            self.lambda_mel * mel_loss
+            + self.lambda_duration * (d_loss + self.lambda_sent_dur * sent_d_loss)
+            + self.lambda_pitch * p_loss
+            + self.lambda_energy * e_loss
         )
 
-        return L_G, L_D, {
-            "L_G": L_G.item(),
-            "L_D": L_D.item(),
-            "L_pitch": pitch_loss.item(),
-            "L_energy": energy_loss.item(),
-            "L_duration": duration_loss.item(),
-            "L_VR": L_VR.item(),
-            "L_mel": L_mel.item(),
-            "L_cont": L_cont.item(),
-            "L_spk": L_speaker.item(),
-            "L_style": L_style.item(),
-            "L_adv": L_adv.item(),
-            "L_fm": L_fm.item(),
+        # Style constraint loss L_style (Eq. 15)
+        phn_logits = pred["phoneme_logits"]
+        phn_loss = self.phn_ce_loss(
+            phn_logits.reshape(-1, phn_logits.size(-1)), batch["ref_phonemes"].reshape(-1)
+        )
+        style_loss = phn_loss
+        if not validation:
+            local_valid = ~pred["ref_local_masks"]
+            spk_targets = batch["speakers"].unsqueeze(1).expand_as(local_valid)
+            spk_loss = self.spk_ce_loss(pred["speaker_logits"][local_valid], spk_targets[local_valid])
+            style_loss = style_loss + spk_loss
+
+        g_loss = recon_loss + self.lambda_style * style_loss
+        adv_loss = fm_loss = torch.zeros_like(g_loss)
+        if d_fake is not None:
+            (fake_cond, fake_uncond), (real_cond, real_uncond) = d_fake, d_real
+            adv_loss = self.g_loss_fn(fake_cond[-1], fake_uncond[-1]) # Eq. 16
+            # Feature matching over the hidden discriminator layers (Eq. 17)
+            fm_loss = sum(
+                F.l1_loss(f, r.detach())
+                for f, r in zip(fake_cond[:-1] + fake_uncond[:-1], real_cond[:-1] + real_uncond[:-1])
+            )
+            # Adaptive weight of DiffGAN-TTS (Yang et al., 2021): keeps L_fm on the scale of L_recon
+            lambda_fm = (recon_loss / fm_loss).detach() if self.lambda_fm == "adaptive" else self.lambda_fm
+            g_loss = g_loss + self.lambda_adv * adv_loss + lambda_fm * fm_loss
+
+        losses = {
+            "g_loss" : g_loss.item(),
+            "recon_loss" : recon_loss.item(),
+            "mel_loss" : mel_loss.item(),
+            "pitch_loss" : p_loss.item(),
+            "energy_loss" : e_loss.item(),
+            "duration_loss" : d_loss.item(),
+            "sent_duration_loss" : sent_d_loss.item(),
+            "phoneme_cls_loss" : phn_loss.item(),
         }
+        if not validation:
+            losses["speaker_cls_loss"] = spk_loss.item()
+        losses["adv_loss"] = adv_loss.item()
+        losses["fm_loss"] = fm_loss.item() # unweighted
+        return g_loss, losses
 
-    def calc_phone_targets(self, texts, duration_targets, phone_logits_size):
-        """
-        TBD
-        """
-        # Check that texts and duration_targets are of same size
-        assert texts.shape == duration_targets.shape, \
-            "Shape miswatch in 'calc_phone_targets'!"
-        batch_frame_targets = []
-        for i in range(texts.size(0)):
-            # Repeat each phoneme ID by its duration count for this sample
-            frame_seq = torch.repeat_interleave(texts[i], duration_targets[i].long())
-            batch_frame_targets.append(frame_seq)
-
-        # Pad to batch max length -> [B, T_mel]
-        phone_targets = torch.nn.utils.rnn.pad_sequence(
-            batch_frame_targets, batch_first=True, padding_value=0
+    def duration_loss(self, log_d_pred, d_targets, src_masks):
+        """ MSE on log durations (FastSpeech2) + log sentence duration (DiffGAN-TTS) """
+        log_d_targets = torch.log(d_targets.float() + 1)
+        d_loss = self.mse_loss(log_d_pred.masked_select(src_masks), log_d_targets.masked_select(src_masks))
+        d_pred = (torch.exp(log_d_pred) - 1).clamp(min=0) * src_masks
+        sent_d_loss = self.mse_loss(
+            torch.log(d_pred.sum(-1) + 1), torch.log((d_targets.float() * src_masks).sum(-1) + 1)
         )
+        return d_loss, sent_d_loss
 
-        phone_targets_down = F.interpolate(
-            phone_targets.unsqueeze(1).float(),
-            size=phone_logits_size,
-            mode="nearest"
-        ).squeeze(1).long()
+    def l1_mel_loss(self, mel_pred, mel_target, mel_masks):
+        """ Masked L1 on [B, T, n_mel] """
+        mask = mel_masks.unsqueeze(-1).expand_as(mel_target)
+        return F.l1_loss(mel_pred.masked_select(mask), mel_target.masked_select(mask))
 
-        return phone_targets_down
+    def feature_loss(self, prediction, target, level, src_masks, mel_masks):
+        """ L1 / MSE on pitch / energy on phoneme or frame level """
+        mask = src_masks if level == "phoneme_level" else mel_masks
+        target = target[:, :mask.shape[1]]
+        return self.variance_loss_fn(prediction.masked_select(mask), target.masked_select(mask))
 
-    def compute_generator_adv_loss(self, fake_uncond_outputs, fake_cond_outputs):
-        """
-        TBD
-        """
-        L_adv = 0.0
-        num_heads = 0
-        for uncond_score, cond_score in zip(fake_uncond_outputs, fake_cond_outputs):
-            loss_uncond = F.mse_loss(uncond_score, torch.ones_like(uncond_score))
-            loss_cond = F.mse_loss(cond_score, torch.ones_like(cond_score))
-            L_adv += (loss_uncond + loss_cond)
-            num_heads += 2
-        return L_adv / num_heads
-
-    def compute_discriminator_loss(self, real_uncond_outputs, real_cond_outputs, 
-                                   fake_uncond_outputs, fake_cond_outputs):
-        """
-        TBD
-        """
-        L_D = 0.0
-        num_heads = 0
-        for real_u, real_c, fake_u, fake_c in zip(
-            real_uncond_outputs, real_cond_outputs, fake_uncond_outputs, fake_cond_outputs
-        ):
-            loss_real_u = F.mse_loss(real_u, torch.ones_like(real_u))
-            loss_real_c = F.mse_loss(real_c, torch.ones_like(real_c))
-            loss_fake_u = F.mse_loss(fake_u, torch.zeros_like(fake_u))
-            loss_fake_c = F.mse_loss(fake_c, torch.zeros_like(fake_c))
-
-            L_D += (loss_real_u + loss_real_c + loss_fake_u + loss_fake_c)
-            num_heads += 4
-        return L_D / num_heads
-
-    def compute_feature_matching_loss(self, real_features, fake_features):
-        """
-        Computes Feature Matching Loss: sum of L1 distances across
-        intermediate layer activations
-        """
-        L_fm = 0.0
-        num_layers = 0
-
-        # Iterate over scales
-        for real_feats, fake_feats in zip(real_features, fake_features):
-            # Iterate over conv layers within scale
-            for real_f, fake_f in zip(real_feats, fake_feats):
-                # L1 norm between real and fake activations (detach real to avoid G updating R)
-                L_fm += F.l1_loss(fake_f, real_f.detach())
-                num_layers += 1
-
-        return L_fm / num_layers
+    def ssim_loss(self, mel_pred, mel_target, mel_masks):
+        """ 1 - SSIM on [B, 1, T, n_mel], padding is set to the same value in both """
+        # ponytail: padded frames are identical in pred and target -> SSIM 1 there, which slightly
+        # dilutes the loss for batches with much padding. Per-sample masked SSIM if that matters.
+        # Padding is filled with the silence floor so the borders look like real silence
+        mask = mel_masks.unsqueeze(-1)
+        floor = mel_target.min().detach()
+        mel_pred = torch.where(mask, mel_pred, floor)
+        mel_target = torch.where(mask, mel_target, floor)
+        data_range = (mel_target.max() - floor).clamp(min=1.0).item()
+        return 1.0 - ssim(mel_pred.unsqueeze(1), mel_target.unsqueeze(1), data_range=data_range)

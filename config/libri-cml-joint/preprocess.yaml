@@ -1,0 +1,38 @@
+# Joint English (LibriTTS-360) + German (CML-TTS) model. Not used for preprocessing:
+# both datasets are preprocessed with their own config (config/libri-360, config/cml-train-de).
+dataset: "LibriTTS-CML-Joint"
+
+path:
+  lexicon_path: "data/libritts-lexicon.txt" # English lexicon (fallback of inference.lexicon.en)
+
+# Text frontend of synthesize.py (modules/Dataset.py:DatasetVal), language per line: wav|text|en
+inference:
+  lexicon:
+    en: "data/libritts-lexicon.txt"
+    de: "~/Documents/MFA/pretrained_models/dictionary/german_mfa.dict"
+  g2p_model: # MFA G2P for German words missing in the dictionary (English: g2p_en)
+    de: "german_mfa"
+  conda: "~/Software/miniconda3/bin/conda"
+  conda_env: "aligner"
+
+preprocessing:
+  text:
+    text_cleaners: ["english_cleaners"] # unused for phoneme input ({...}), German: german_cleaners
+    language: "multi" # English + German phoneme vocabulary (397 symbols)
+  audio:
+    sampling_rate: 22050
+    max_wav_value: 32768.0
+  stft:
+    filter_length: 1024
+    hop_length: 256
+    win_length: 1024
+  mel:
+    n_mel_channels: 80
+    mel_fmin: 0
+    mel_fmax: 8000 # please set to 8000 for HiFi-GAN vocoder, set to null for MelGAN vocoder
+  pitch:
+    feature: "frame_level" # support 'phoneme_level' or 'frame_level'
+    normalization: True
+  energy:
+    feature: "frame_level" # support 'phoneme_level' or 'frame_level'
+    normalization: True

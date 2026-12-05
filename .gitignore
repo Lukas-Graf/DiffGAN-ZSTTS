@@ -225,8 +225,20 @@ data/LibriTTS/
 data/LibriTTS-Dev-Prep/
 *.gz
 *.png
+!doc/*.png
 *.TextGrid
 data/*.txt
 *.7z
 model/*
 doc/*.pdf
+data/LibriTTS-Clean360-Prep/
+logs/*
+hifigan
+# speechbrain ECAPA (evaluate.py), symlinks to the HF cache
+pretrained_models
+testing/*.json
+data/CML-TTS-DE/*
+LibriTTS-Dev-Clean
+archive
+LibriTTS-360
+CML-TTS-DE-Dev
