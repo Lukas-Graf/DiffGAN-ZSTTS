@@ -38,6 +38,7 @@ multi-speaker TTS model, trained on **English** and **German**.
 - [ ] Finish code documentation
 - [ ] Lint code
 - [ ] Upload model checkpoints to huggingface
+- [ ] Create a website for samples
 
 ## Results
 
